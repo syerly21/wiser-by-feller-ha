@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+
+set -e
+
+cd "$(dirname "$0")/.."
+
+alias lint='./scripts/lint.sh'
+
+# Install dependencies
+python3 -m pip install --requirement requirements.txt
+python3 -m pip install --requirement requirements.dev.txt
+python3 -m pip install --requirement requirements.test.txt

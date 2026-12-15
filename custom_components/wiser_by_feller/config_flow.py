@@ -1,0 +1,359 @@
+"""Config flow for Wiser by Feller integration."""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from aiohttp import ClientResponseError, ConnectionTimeoutError
+from aiohttp.client_exceptions import ClientError
+from aiowiserbyfeller import (
+    Auth,
+    AuthorizationFailed,
+    UnauthorizedUser,
+    UnsuccessfulRequest,
+    WiserByFellerAPI,
+)
+from homeassistant import config_entries
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import CONF_HOST, CONF_USERNAME
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.data_entry_flow import AbortFlow
+from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.service_info.dhcp import DhcpServiceInfo
+from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
+import voluptuous as vol
+
+from .const import (
+    CONF_IMPORTUSER,
+    DEFAULT_API_USER,
+    DEFAULT_IMPORT_USER,
+    DOMAIN,
+    IMPORT_USER_UNKNOWN,
+    OPTIONS_ALLOW_MISSING_GATEWAY_DATA,
+)
+from .exceptions import CannotConnect, InvalidAuth
+
+_LOGGER = logging.getLogger(__name__)
+
+
+def _import_user_form_default(stored: str | None) -> str:
+    """Resolve the import user prefilled in a form.
+
+    A missing or unknown stored value must not be offered as an actual default
+    (it would be sent to claim() verbatim), so fall back to the real default.
+    """
+    if not stored or stored == IMPORT_USER_UNKNOWN:
+        return DEFAULT_IMPORT_USER
+    return stored
+
+
+STEP_USER_DATA_SCHEMA = vol.Schema(
+    {
+        vol.Required(CONF_HOST): cv.string,
+        vol.Required(CONF_USERNAME, default=DEFAULT_API_USER): cv.string,
+        vol.Required(CONF_IMPORTUSER, default=DEFAULT_IMPORT_USER): cv.string,
+    }
+)
+
+OPTIONS_SCHEMA = vol.Schema(
+    {
+        vol.Required(OPTIONS_ALLOW_MISSING_GATEWAY_DATA, default=False): bool,
+    }
+)
+
+
+class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
+    """Handle a config flow for Wiser by Feller."""
+
+    VERSION = 1
+    MINOR_VERSION = 1
+
+    _reauth_entry: ConfigEntry
+    _reauth_entry_data: dict[str, Any]
+    _discovered_host: str | None = None
+    _discovered_name: str | None = None
+
+    async def async_step_user(self, user_input: dict[str, Any] | None = None):
+        """Handle the initial step."""
+        if self._discovered_name and self._discovered_host:
+            name = (
+                f"{self._discovered_name} (µGateway)"
+                if self._discovered_name != "µGateway"
+                else self._discovered_name
+            )
+            self.context["title_placeholders"] = {
+                "name": name,
+                "host": self._discovered_host,
+            }
+
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            try:
+                info = await self.validate_input(self.hass, user_input)
+                await self.async_set_unique_id(info["sn"])
+            except (CannotConnect, UnsuccessfulRequest) as e:
+                err = str(e)
+
+                if "not a directory" in err:
+                    errors["base"] = "invalid_import_user"
+                elif "no site info" in err:
+                    errors["base"] = "no_site_info"
+                else:
+                    errors["base"] = "cannot_connect"
+
+                _LOGGER.exception("Failed to connect: %s", err)
+            except InvalidAuth:
+                errors["base"] = "invalid_auth"
+                _LOGGER.exception("Invalid authentication")
+            except AbortFlow:
+                raise
+            except ClientResponseError as e:
+                if e.status == 404:
+                    return self.async_abort(reason="not_wiser_gateway")
+
+                errors["base"] = (
+                    f"Unexpected error while trying to connect: {type(e)} {e}"
+                )
+                _LOGGER.exception("Unexpected exception")
+            except ConnectionTimeoutError:
+                errors["base"] = "connection_timeout"
+                _LOGGER.exception("Connection timeout")
+            except Exception as e:
+                errors["base"] = (
+                    f"Unexpected error while trying to connect: {type(e)} {e}"
+                )
+                _LOGGER.exception("Unexpected exception")
+            else:
+                return self.async_create_entry(title=info["title"], data=info)
+
+        # Dynamically set the default value for CONF_HOST
+        step_user_data_schema = vol.Schema(
+            {
+                vol.Required(
+                    CONF_HOST, default=self._discovered_host or vol.UNDEFINED
+                ): cv.string,
+                vol.Required(CONF_USERNAME, default=DEFAULT_API_USER): cv.string,
+                vol.Required(CONF_IMPORTUSER, default=DEFAULT_IMPORT_USER): cv.string,
+            }
+        )
+
+        return self.async_show_form(
+            step_id="user",
+            data_schema=step_user_data_schema,
+            errors=errors,
+        )
+
+    async def async_step_dhcp(self, discovery_info: DhcpServiceInfo):
+        """Handle a flow initialized by discovery."""
+        try:
+            session = async_get_clientsession(self.hass)
+            auth = Auth(session, discovery_info.ip)
+            api = WiserByFellerAPI(auth)
+            info = await api.async_get_info()
+        except Exception:  # noqa: BLE001
+            return self.async_abort(reason="not_wiser_gateway")
+
+        await self.async_set_unique_id(info["sn"])
+        self._abort_if_unique_id_configured({CONF_HOST: discovery_info.ip})
+        self._async_abort_entries_match({CONF_HOST: discovery_info.ip})
+        self._discovered_host = discovery_info.ip
+        site = await api.async_get_site_info()
+        self._discovered_name = site.get("name", info.get("hostname", "µGateway"))
+
+        return await self.async_step_user()
+
+    async def async_step_zeroconf(self, discovery_info: ZeroconfServiceInfo):
+        """Handle a flow initialized by discovery (mdns)."""
+
+        try:
+            host = discovery_info.host
+            session = async_get_clientsession(self.hass)
+            auth = Auth(session, host)
+            api = WiserByFellerAPI(auth)
+            info = await api.async_get_info()
+        except Exception:  # noqa: BLE001
+            return self.async_abort(reason="not_wiser_gateway")
+
+        await self.async_set_unique_id(info["sn"])
+        self._abort_if_unique_id_configured({CONF_HOST: host})
+        self._async_abort_entries_match({CONF_HOST: host})
+        self._discovered_host = host
+        site = await api.async_get_site_info()
+        self._discovered_name = site.get("name", info.get("hostname", "µGateway"))
+
+        return await self.async_step_user()
+
+    async def validate_input(
+        self,
+        hass: HomeAssistant,
+        user_input: dict[str, Any],
+        allow_existing: bool = False,
+    ) -> dict[str, Any]:
+        """Validate user input for µGateway setup."""
+        session = async_get_clientsession(hass)
+        auth = Auth(session, user_input[CONF_HOST])
+        api = WiserByFellerAPI(auth)
+        info = await api.async_get_info()
+        site = await api.async_get_site_info()
+
+        await self.async_set_unique_id(info["sn"])
+        if not allow_existing:
+            self._abort_if_unique_id_configured({CONF_HOST: user_input[CONF_HOST]})
+            self._async_abort_entries_match({CONF_HOST: user_input[CONF_HOST]})
+
+        try:
+            token = await auth.claim(
+                user_input[CONF_USERNAME], user_input[CONF_IMPORTUSER]
+            )
+        except (AuthorizationFailed, ClientError) as err:
+            raise CannotConnect(str(err)) from err
+
+        return {
+            "title": site.get("name", info.get("hostname", "µGateway")),
+            "token": token,
+            "sn": info["sn"],
+            "host": user_input[CONF_HOST],
+            "username": user_input[CONF_USERNAME],
+            CONF_IMPORTUSER: user_input[CONF_IMPORTUSER],
+        }
+
+    async def async_step_reconfigure(self, user_input: dict[str, Any] | None = None):
+        """Handle reconfiguration of an existing entry (e.g. host IP changed)."""
+        reconfigure_entry = self._get_reconfigure_entry()
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            try:
+                info = await self.validate_input(self.hass, user_input, True)
+            except (CannotConnect, UnsuccessfulRequest) as e:
+                err = str(e)
+                if "not a directory" in err:
+                    errors["base"] = "invalid_import_user"
+                elif "no site info" in err:
+                    errors["base"] = "no_site_info"
+                else:
+                    errors["base"] = "cannot_connect"
+                _LOGGER.exception("Failed to connect: %s", err)
+            except InvalidAuth:
+                errors["base"] = "invalid_auth"
+                _LOGGER.exception("Invalid authentication")
+            except ClientResponseError as e:
+                if e.status == 404:
+                    return self.async_abort(reason="not_wiser_gateway")
+                errors["base"] = "cannot_connect"
+                _LOGGER.exception("Unexpected exception")
+            except ConnectionTimeoutError:
+                errors["base"] = "connection_timeout"
+                _LOGGER.exception("Connection timeout")
+            except Exception:
+                _LOGGER.exception("Unexpected exception")
+                errors["base"] = "unknown"
+            else:
+                self._abort_if_unique_id_mismatch(reason="wrong_device")
+                return self.async_update_reload_and_abort(reconfigure_entry, data=info)
+
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        CONF_HOST,
+                        default=reconfigure_entry.data.get(CONF_HOST),
+                    ): cv.string,
+                    vol.Required(
+                        CONF_USERNAME,
+                        default=reconfigure_entry.data.get(
+                            CONF_USERNAME, DEFAULT_API_USER
+                        ),
+                    ): cv.string,
+                    vol.Required(
+                        CONF_IMPORTUSER,
+                        default=_import_user_form_default(
+                            reconfigure_entry.data.get(CONF_IMPORTUSER)
+                        ),
+                    ): cv.string,
+                }
+            ),
+            errors=errors,
+        )
+
+    async def async_step_reauth(self, entry_data: dict[str, Any]):
+        """Handle configuration by re-auth."""
+        self._reauth_entry_data = entry_data
+        reauth_entry = self.hass.config_entries.async_get_entry(
+            self.context["entry_id"]
+        )
+        assert reauth_entry is not None
+        self._reauth_entry = reauth_entry
+        return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_confirm(self, user_input: dict[str, Any] | None = None):
+        """Handle re-authentication with new credentials."""
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            try:
+                info = await self.validate_input(self.hass, user_input, True)
+                await self.async_set_unique_id(info["sn"])
+            except CannotConnect:
+                errors["base"] = "cannot_connect"
+            except (InvalidAuth, UnauthorizedUser):
+                errors["base"] = "invalid_auth"
+            except Exception:
+                _LOGGER.exception("Unexpected exception")
+                errors["base"] = "unknown"
+            else:
+                self.hass.config_entries.async_update_entry(
+                    self._reauth_entry,
+                    data=info,
+                )
+                await self.hass.config_entries.async_reload(self._reauth_entry.entry_id)
+
+                return self.async_abort(reason="reauth_successful")
+
+        return self.async_show_form(
+            step_id="reauth_confirm",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        CONF_HOST, default=self._reauth_entry_data.get(CONF_HOST)
+                    ): str,
+                    vol.Required(
+                        CONF_USERNAME,
+                        default=self._reauth_entry_data.get(
+                            CONF_USERNAME, DEFAULT_API_USER
+                        ),
+                    ): str,
+                    vol.Required(
+                        CONF_IMPORTUSER,
+                        default=_import_user_form_default(
+                            self._reauth_entry_data.get(CONF_IMPORTUSER)
+                        ),
+                    ): str,
+                }
+            ),
+            errors=errors,
+        )
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry):
+        """Get the options flow for this handler."""
+        return OptionsFlowHandler()
+
+
+class OptionsFlowHandler(config_entries.OptionsFlow):
+    """Handles options flow for the component."""
+
+    async def async_step_init(self, user_input: dict[str, Any] | None = None):
+        """Manage the options."""
+        if user_input is not None:
+            return self.async_create_entry(data=user_input)
+
+        return self.async_show_form(
+            step_id="init",
+            data_schema=self.add_suggested_values_to_schema(
+                OPTIONS_SCHEMA, self.config_entry.options
+            ),
+        )
